@@ -1,4 +1,4 @@
-//! mojie (文字絵, "letter picture"): video in, ASCII live wallpaper out.
+//! mojie (文字絵, "letter picture"): video in, live wallpaper out, in ASCII or as it is.
 
 // Index loops mirror the notation of the H.264 specification.
 #![allow(clippy::needless_range_loop)]
@@ -10,6 +10,7 @@ mod font;
 mod h264;
 mod mp4;
 mod sys;
+mod video;
 mod wayland;
 
 use desktop::Desktop;
@@ -20,16 +21,19 @@ use std::process::{Command, ExitCode, Stdio};
 use wayland::Layer;
 
 const HELP: &str = "\
-mojie - turns a video into an ASCII live wallpaper
+mojie - turns a video into a live wallpaper, drawn with letters or as it is
 
 USAGE
   mojie VIDEO [OPTIONS]            convert (once) and set as wallpaper
+  mojie VIDEO --normal             the same without letters: a normal live wallpaper
   mojie convert VIDEO [OPTIONS]    only convert
-  mojie play CLIP [--layer L]      play a converted clip in the foreground
+  mojie play CLIP [--layer L]      play a clip or an H.264 .mp4 in the foreground
   mojie export CLIP OUT.mp4        save a clip as a normal video (needs ffmpeg)
   mojie stop                       stop the wallpaper, also at login
 
-LOOK
+A new wallpaper replaces the one before it.
+
+LOOK (letters only, except --resolution)
   -s, --size N          letter size in pixels (default 8)
   -c, --color C         \"source\" for the video's colours, or one like \"#00ff88\"
   -b, --background C    background colour (default #000000)
@@ -40,7 +44,8 @@ LOOK
   -r, --resolution WxH  default: your largest monitor
 
 VIDEO
-      --fps N           default: the video's own, at most 30
+  -n, --normal          show the video itself at full quality, without letters
+      --fps N           default: the video's own (with letters: at most 30)
       --start S         start at this second
       --duration S      use only this many seconds
 
@@ -64,6 +69,9 @@ struct Args {
     force: bool,
     layer: Option<Layer>,
     keep_icons: bool,
+    normal: bool,
+    /// An option that only makes sense with letters.
+    letters: Option<String>,
 }
 
 fn color(s: &str) -> Res<[u8; 3]> {
@@ -96,6 +104,8 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Res<Args> {
         force: false,
         layer: None,
         keep_icons: false,
+        normal: false,
+        letters: None,
     };
     while let Some(arg) = raw.next() {
         // Accept both "--name value" and "--name=value".
@@ -108,6 +118,22 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Res<Args> {
             Ok(n) if (min..=max).contains(&n) => Ok(n),
             _ => Err(format!("{name} must be a number from {min} to {max}")),
         };
+        const LETTERS: [&str; 11] = [
+            "-s",
+            "--size",
+            "--font-size",
+            "-c",
+            "--color",
+            "-b",
+            "--background",
+            "--chars",
+            "--font",
+            "--gamma",
+            "--invert",
+        ];
+        if LETTERS.contains(&&name[..]) {
+            a.letters = Some(name.clone());
+        }
         match &name[..] {
             "-s" | "--size" | "--font-size" => a.o.font_size = number(value()?, 4.0, 200.0)? as f32,
             "-c" | "--color" => {
@@ -132,6 +158,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Res<Args> {
             "-o" | "--output" => a.output = Some(value()?.into()),
             "--force" => a.force = true,
             "--keep-icons" => a.keep_icons = true,
+            "-n" | "--normal" => a.normal = true,
             "--layer" => {
                 a.layer = Some(match &value()?[..] {
                     "background" => Layer::Background,
@@ -144,11 +171,14 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Res<Args> {
             _ => a.words.push(name),
         }
     }
+    if let Some(name) = a.letters.as_ref().filter(|_| a.normal) {
+        return Err(format!("{name} is for letters and does not go with --normal"));
+    }
     Ok(a)
 }
 
 /// The clip's file name changes whenever the video or an option changes.
-fn clip_path(input: &Path, size: (usize, usize), o: &convert::Options) -> Res<PathBuf> {
+fn clip_path(input: &Path, size: (usize, usize), o: &convert::Options, normal: bool) -> Res<PathBuf> {
     let full = std::fs::canonicalize(input).map_err(|e| format!("cannot open {}: {e}", input.display()))?;
     let meta = std::fs::metadata(&full).map_err(|e| e.to_string())?;
     let mut h = std::hash::DefaultHasher::new();
@@ -157,7 +187,8 @@ fn clip_path(input: &Path, size: (usize, usize), o: &convert::Options) -> Res<Pa
     (o.fps.map(f64::to_bits), o.start.to_bits(), o.duration.map(f64::to_bits)).hash(&mut h);
     let stem = full.file_stem().unwrap_or_default().to_string_lossy();
     let dir = desktop::home().join("Videos/mojie");
-    Ok(dir.join(format!("{stem}-{:08x}.mojie", h.finish() as u32)))
+    let kind = if normal { "normal.mp4" } else { "mojie" };
+    Ok(dir.join(format!("{stem}-{:08x}.{kind}", h.finish() as u32)))
 }
 
 fn convert(a: &Args) -> Res<PathBuf> {
@@ -166,16 +197,28 @@ fn convert(a: &Args) -> Res<PathBuf> {
     let size = a.resolution.or_else(wayland::screen_size).unwrap_or((1920, 1080));
     let output = match &a.output {
         Some(o) => o.clone(),
-        None => clip_path(input, size, &a.o)?,
+        None => clip_path(input, size, &a.o, a.normal)?,
     };
-    if a.output.is_none() && !a.force && clip::Reader::open(&output).is_ok() {
+    let usable = || match a.normal {
+        true => wayland::video::probe(&output).is_ok(),
+        false => clip::Reader::open(&output).is_ok(),
+    };
+    if a.output.is_none() && !a.force && usable() {
         println!("Already converted: {}", output.display());
         return Ok(output);
     }
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    convert::convert(input, &output, size.0, size.1, &a.o)?;
+    if a.normal {
+        if output.exists() && std::fs::canonicalize(&output).ok() == std::fs::canonicalize(input).ok() {
+            return Err("the output would overwrite the video".into());
+        }
+        let o = video::Options { fps: a.o.fps, start: a.o.start, duration: a.o.duration };
+        video::prepare(input, &output, size, &o)?;
+    } else {
+        convert::convert(input, &output, size.0, size.1, &a.o)?;
+    }
     let mb = std::fs::metadata(&output).map_or(0, |m| m.len()) as f64 / 1e6;
     println!("Saved {} ({mb:.1} MB)", output.display());
     Ok(output)
@@ -194,11 +237,12 @@ fn set(a: &Args) -> Res<()> {
         }
         let clip = convert(a)?;
         let video = clip.with_extension("mp4");
-        if a.force || !video.is_file() {
+        if !a.normal && (a.force || !video.is_file()) {
             export(&clip, &video)?;
         }
-        desktop::stop_player();
-        return desktop::apply_plasma_video(&video);
+        desktop::apply_plasma_video(&video)?;
+        desktop::forget_player();
+        return Ok(());
     }
     let clip = convert(a)?;
     // On KDE, clicking the desktop would raise it above a background window.
@@ -265,9 +309,15 @@ fn run() -> Res<()> {
             Ok(())
         }
         ("play", [clip]) => {
-            let reader = clip::Reader::open(Path::new(clip))?;
-            desktop::write_pid();
-            wayland::play(reader, a.layer.unwrap_or(Layer::Background))
+            let (path, layer) = (Path::new(clip), a.layer.unwrap_or(Layer::Background));
+            if clip::is_clip(path) {
+                let reader = clip::Reader::open(path)?;
+                desktop::write_pid();
+                wayland::play(reader, layer)
+            } else {
+                desktop::write_pid();
+                wayland::video::play(path, layer)
+            }
         }
         ("export", [clip, out]) => export(Path::new(clip), Path::new(out)),
         ("convert", _) => convert(&a).map(drop),

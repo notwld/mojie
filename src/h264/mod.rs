@@ -3,6 +3,9 @@
 //! Covers 8-bit 4:2:0 progressive video: Baseline (without FMO/ASO), Main and High
 //! profile, CAVLC and CABAC, I/P/B slices, all prediction modes and the deblocking
 //! filter. Output is bit-exact. Anything else returns `Error::Unsupported`.
+//!
+//! With a `vaapi::Device`, this module only parses headers and tracks reference pictures,
+//! and the graphics chip does the rest.
 
 mod bits;
 mod cabac_tables;
@@ -11,6 +14,7 @@ mod params;
 mod recon;
 mod slice;
 mod tables;
+pub mod vaapi;
 
 pub use bits::unescape;
 pub use params::Sps;
@@ -23,6 +27,14 @@ use std::sync::Arc;
 pub enum Error {
     Unsupported(&'static str),
     Corrupt(&'static str),
+    /// The graphics chip or its driver failed.
+    Hardware(String),
+}
+
+impl From<String> for Error {
+    fn from(e: String) -> Error {
+        Error::Hardware(e)
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -30,6 +42,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Unsupported(s) => write!(f, "unsupported H.264 feature: {s}"),
             Error::Corrupt(s) => write!(f, "damaged H.264 data: {s}"),
+            Error::Hardware(s) => write!(f, "{s}"),
         }
     }
 }
@@ -44,8 +57,12 @@ pub struct Picture {
     pub height: usize,
     /// Y, Cb, Cr. Strides are `width`, `width / 2`, `width / 2`.
     pub planes: [Vec<u8>; 3],
+    /// The VA-API surface that holds the picture instead of `planes`, if decoded in hardware.
+    pub surface: u32,
     id: i32,
     poc: i32,
+    /// Picture order counts of the top and bottom field; `poc` is the smaller one.
+    pocs: [i32; 2],
     /// Per 4x4 block.
     mv: [Vec<Mv>; 2],
     /// Per 8x8 block: reference index and the id of that picture, -1 if unused.
@@ -60,12 +77,19 @@ impl Picture {
             width: mbw * 16,
             height: mbh * 16,
             planes: [vec![0; n * 256], vec![128; n * 64], vec![128; n * 64]],
+            surface: 0,
             id: 0,
             poc: 0,
+            pocs: [0; 2],
             mv: [vec![[0; 2]; n * 16], vec![[0; 2]; n * 16]],
             ref_idx: [vec![-1; n * 4], vec![-1; n * 4]],
             ref_id: [vec![-1; n * 4], vec![-1; n * 4]],
         }
+    }
+
+    /// A picture whose contents live in video memory.
+    fn in_hardware(mbw: usize, mbh: usize, surface: u32) -> Picture {
+        Picture { width: mbw * 16, height: mbh * 16, surface, ..Picture::new(0, 0) }
     }
 }
 
@@ -138,6 +162,7 @@ struct DeblockParams {
 
 #[derive(Default)]
 pub struct Decoder {
+    hardware: Option<vaapi::Device>,
     sps: Vec<Option<Arc<Sps>>>,
     pps: Vec<Option<Arc<Pps>>>,
     active: Option<Arc<Sps>>,
@@ -158,6 +183,15 @@ pub struct Decoder {
 impl Decoder {
     pub fn new() -> Decoder {
         Decoder::default()
+    }
+
+    /// Decodes on the graphics chip.
+    pub fn in_hardware(device: vaapi::Device) -> Decoder {
+        Decoder { hardware: Some(device), ..Decoder::default() }
+    }
+
+    pub fn hardware(&self) -> Option<&vaapi::Device> {
+        self.hardware.as_ref()
     }
 
     pub fn sps(&self) -> Option<&Sps> {
@@ -196,16 +230,28 @@ impl Decoder {
                 1 | 5 => {
                     let mut rbsp = std::mem::take(&mut self.rbsp);
                     unescape(nal, &mut rbsp);
-                    let result = self.slice(&rbsp, &mut current);
+                    let result = self.slice(nal, &rbsp, &mut current);
                     self.rbsp = rbsp;
-                    result?;
+                    if let Err(e) = result {
+                        self.pool.extend(current.map(|(pic, _)| Arc::new(pic)));
+                        return Err(e);
+                    }
                 }
                 _ => {}
             }
         }
         let Some((mut pic, hdr)) = current else { return Ok(None) };
-        deblock::picture(&mut pic, &self.mbs, &self.slices);
+        match &mut self.hardware {
+            Some(hw) => {
+                if let Err(e) = hw.end(pic.surface) {
+                    self.pool.push(Arc::new(pic));
+                    return Err(Error::Hardware(e));
+                }
+            }
+            None => deblock::picture(&mut pic, &self.mbs, &self.slices),
+        }
         if hdr.mmco.iter().any(|m| m.0 == 5) {
+            pic.pocs = pic.pocs.map(|p| p - pic.poc);
             pic.poc = 0;
         }
         let pic = Arc::new(pic);
@@ -213,7 +259,7 @@ impl Decoder {
         Ok(Some(pic))
     }
 
-    fn slice(&mut self, rbsp: &[u8], current: &mut Option<(Picture, SliceHeader)>) -> Res<()> {
+    fn slice(&mut self, nal: &[u8], rbsp: &[u8], current: &mut Option<(Picture, SliceHeader)>) -> Res<()> {
         let mut r = BitReader::new(&rbsp[1..]);
         let hdr = SliceHeader::parse(&mut r, rbsp[0], &self.sps, &self.pps)?;
         if hdr.redundant {
@@ -222,18 +268,24 @@ impl Decoder {
         let (sps, pps) = (hdr.sps.clone(), hdr.pps.clone());
         if current.is_none() {
             self.start_picture(&hdr, &sps)?;
-            let poc = self.picture_order_count(&hdr, &sps);
-            let mut pic = self.take_picture(&sps);
-            pic.poc = poc;
+            let pocs = self.picture_order_count(&hdr, &sps);
+            let mut pic = self.take_picture(&sps)?;
+            pic.pocs = pocs;
+            pic.poc = pocs[0].min(pocs[1]);
             pic.id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1) & i32::MAX;
+            let begun = self.hardware.as_mut().map(|hw| hw.begin(&pic, &hdr, &self.refs));
             *current = Some((pic, hdr.clone()));
+            begun.transpose()?;
         }
         let pic = &mut current.as_mut().unwrap().0;
         if pic.width != sps.mb_width * 16 || pic.height != sps.mb_height * 16 {
             return Err(Error::Corrupt("size changed inside a frame"));
         }
         let lists = self.ref_lists(&hdr, pic.poc, &sps)?;
+        if let Some(hw) = &mut self.hardware {
+            return Ok(hw.slice(nal, 8 + r.pos, &hdr, &lists)?);
+        }
         let slice_no = self.slices.len() as i32;
         self.slices.push(DeblockParams {
             mode: hdr.deblock_mode,
@@ -244,16 +296,19 @@ impl Decoder {
         slice::decode(r, &hdr, pic, &mut self.mbs, lists, slice_no)
     }
 
-    fn take_picture(&mut self, sps: &Sps) -> Picture {
+    fn take_picture(&mut self, sps: &Sps) -> Res<Picture> {
         // Reuse the memory of a picture nobody needs any more.
         if let Some(i) = self.pool.iter().position(|p| Arc::strong_count(p) == 1) {
             if let Ok(p) = Arc::try_unwrap(self.pool.swap_remove(i)) {
                 if p.width == sps.mb_width * 16 && p.height == sps.mb_height * 16 {
-                    return p;
+                    return Ok(p);
                 }
             }
         }
-        Picture::new(sps.mb_width, sps.mb_height)
+        Ok(match &mut self.hardware {
+            Some(hw) => Picture::in_hardware(sps.mb_width, sps.mb_height, hw.surface()?),
+            None => Picture::new(sps.mb_width, sps.mb_height),
+        })
     }
 
     fn start_picture(&mut self, hdr: &SliceHeader, sps: &Arc<Sps>) -> Res<()> {
@@ -267,7 +322,10 @@ impl Decoder {
             if resized {
                 self.refs.clear();
                 self.pool.clear();
-                self.mbs = vec![EMPTY_MB; sps.mb_width * sps.mb_height];
+                match &mut self.hardware {
+                    Some(hw) => hw.configure(sps.mb_width * 16, sps.mb_height * 16)?,
+                    None => self.mbs = vec![EMPTY_MB; sps.mb_width * sps.mb_height],
+                }
             }
             self.active = Some(sps.clone());
         }
@@ -302,7 +360,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn picture_order_count(&mut self, h: &SliceHeader, sps: &Sps) -> i32 {
+    fn picture_order_count(&mut self, h: &SliceHeader, sps: &Sps) -> [i32; 2] {
         let max_num = 1 << sps.log2_max_frame_num;
         let offset = if h.idr {
             0
@@ -331,7 +389,7 @@ impl Decoder {
                     self.prev_poc_lsb = h.poc_lsb;
                 }
                 let top = msb + h.poc_lsb;
-                top.min(top + h.delta_poc_bottom)
+                [top, top + h.delta_poc_bottom]
             }
             1 => {
                 let cycle = &sps.ref_frame_offsets;
@@ -350,10 +408,10 @@ impl Decoder {
                     poc += sps.offset_non_ref;
                 }
                 let top = poc + h.delta_poc[0];
-                top.min(top + sps.offset_top_bottom + h.delta_poc[1])
+                [top, top + sps.offset_top_bottom + h.delta_poc[1]]
             }
-            _ if h.idr => 0,
-            _ => 2 * (offset + h.frame_num) - !is_ref as i32,
+            _ if h.idr => [0; 2],
+            _ => [2 * (offset + h.frame_num) - !is_ref as i32; 2],
         };
         self.prev_frame_num = h.frame_num;
         self.prev_frame_num_offset = offset;
@@ -537,6 +595,40 @@ mod tests {
                 }
             }
             assert_eq!(hash, expected, "{name}");
+        }
+    }
+
+    /// The graphics chip must produce the same pictures. Skipped where it cannot decode.
+    #[test]
+    fn hardware_matches() {
+        let clips = [
+            ("baseline", include_bytes!("../../tests/data/baseline.mp4") as &[u8]),
+            ("cavlc_bframes", include_bytes!("../../tests/data/cavlc_bframes.mp4") as &[u8]),
+            ("cabac_temporal", include_bytes!("../../tests/data/cabac_temporal.mp4") as &[u8]),
+            ("cabac_slices", include_bytes!("../../tests/data/cabac_slices.mp4") as &[u8]),
+        ];
+        for (name, data) in clips {
+            let device = match vaapi::Device::open(std::path::Path::new("/dev/dri/renderD128")) {
+                Ok(d) => d,
+                Err(e) => return eprintln!("skipped: {e}"),
+            };
+            let path = std::env::temp_dir().join(format!("mojie-{}-hw-{name}.mp4", std::process::id()));
+            std::fs::write(&path, data).unwrap();
+            let mut mp4 = Mp4::open(&path).unwrap();
+            let (mut soft, mut hard) = (Decoder::new(), Decoder::in_hardware(device));
+            for p in &mp4.parameter_sets {
+                soft.parameter_set(p).unwrap();
+                hard.parameter_set(p).unwrap();
+            }
+            let mut buf = vec![];
+            for i in 0..mp4.samples.len() {
+                mp4.read(i, &mut buf).unwrap();
+                let nals = mp4.nals(&buf);
+                let a = soft.decode(&nals).unwrap().unwrap();
+                let b = hard.decode(&nals).unwrap().unwrap();
+                assert!(a.planes == hard.hardware().unwrap().read(&b), "{name}, frame {i}");
+            }
+            std::fs::remove_file(path).unwrap();
         }
     }
 

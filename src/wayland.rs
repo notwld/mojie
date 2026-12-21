@@ -1,10 +1,12 @@
 //! The wallpaper player: a Wayland client that speaks the wire protocol directly.
 
+pub mod video;
+
 use crate::clip::{Header, Painter, Reader};
 use crate::sys::{self, SharedMemory};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -28,6 +30,11 @@ enum Kind {
     /// Frame callback of the surface on this output.
     Frame(u32),
     Buffer(usize),
+    /// Default dmabuf feedback: tells which graphics chip the compositor uses.
+    Feedback,
+    /// A dmabuf that is being turned into a buffer.
+    Import,
+    ColorManager,
 }
 
 #[derive(Default)]
@@ -39,6 +46,8 @@ struct Output {
     surface: u32,
     layer: u32,
     viewport: u32,
+    /// Colour description of the surface (video only).
+    color: u32,
     /// Size in logical pixels; known after the first configure event.
     size: Option<(u32, u32)>,
     resized: bool,
@@ -58,6 +67,12 @@ struct Connection {
     outputs: HashMap<u32, Output>,
     synced: bool,
     released: Vec<usize>,
+    /// Device number of the compositor's graphics chip.
+    gpu: Option<u64>,
+    /// The answer to a dmabuf import: a buffer, or 0 if it was refused.
+    imported: Option<u32>,
+    /// Supported (matrix coefficients, range) pairs.
+    colors: Vec<(u32, u32)>,
 }
 
 const DISPLAY: u32 = 1;
@@ -107,6 +122,9 @@ impl Connection {
             outputs: HashMap::new(),
             synced: false,
             released: vec![],
+            gpu: None,
+            imported: None,
+            colors: vec![],
         };
         let registry = c.new_id(Some(Kind::Registry));
         c.request(DISPLAY, 1, &[registry]);
@@ -135,6 +153,13 @@ impl Connection {
         let r = self.socket.write_all(&self.out).map_err(|_| "the desktop closed the connection".into());
         self.out.clear();
         r
+    }
+
+    /// Sends everything so far, together with a file descriptor for the last request.
+    fn send_fd(&mut self, fd: RawFd) -> Res<()> {
+        let sent = sys::send_with_fd(&self.socket, &self.out, fd).map_err(|e| e.to_string())?;
+        self.out.drain(..sent);
+        Ok(())
     }
 
     fn round_trip(&mut self) -> Res<()> {
@@ -233,6 +258,10 @@ impl Connection {
                 }
             }
             (Kind::Buffer(i), 0) => self.released.push(i),
+            (Kind::Feedback, 2) if a.u32() == 8 => self.gpu = Some(a.u32() as u64 | (a.u32() as u64) << 32),
+            (Kind::Import, 0) => self.imported = Some(a.u32()),
+            (Kind::Import, 1) => self.imported = Some(0),
+            (Kind::ColorManager, 1) => self.colors.push((a.u32(), a.u32())),
             _ => {}
         }
         Ok(())
@@ -258,7 +287,7 @@ impl Connection {
         if gone {
             self.outputs.remove(&name);
         }
-        for (id, destroy) in [(old.viewport, 0), (old.layer, 7), (old.surface, 0)] {
+        for (id, destroy) in [(old.color, 0), (old.viewport, 0), (old.layer, 7), (old.surface, 0)] {
             if id != 0 {
                 self.request(id, destroy, &[]);
             }
@@ -274,6 +303,71 @@ pub fn screen_size() -> Option<(usize, usize)> {
     (best.0 > 0 && best.1 > 0).then_some((best.0 as usize, best.1 as usize))
 }
 
+fn missing(what: &str) -> String {
+    format!("this desktop does not support live wallpapers ({what} is missing)")
+}
+
+/// What is needed to put a surface on every monitor.
+struct Stage {
+    compositor: u32,
+    shell: u32,
+    viewporter: Option<u32>,
+    layer: Layer,
+}
+
+impl Stage {
+    fn new(c: &mut Connection, layer: Layer) -> Res<Stage> {
+        Ok(Stage {
+            compositor: c.global("wl_compositor", 4).ok_or_else(|| missing("wl_compositor"))?,
+            shell: c.global("zwlr_layer_shell_v1", 1).ok_or_else(|| missing("wlr-layer-shell"))?,
+            viewporter: c.global("wp_viewporter", 1),
+            layer,
+        })
+    }
+
+    /// Gives every monitor a wallpaper surface.
+    fn cover_outputs(&self, c: &mut Connection) {
+        let new: Vec<u32> = c.outputs.iter().filter(|(_, o)| o.surface == 0).map(|(&n, _)| n).collect();
+        for name in new {
+            let output = c.outputs[&name].id;
+            let surface = c.new_id(None);
+            c.request(self.compositor, 0, &[surface]);
+            let region = c.new_id(None);
+            c.request(self.compositor, 1, &[region]);
+            c.request(surface, 5, &[region]); // empty input region: clicks pass through
+            c.request(region, 0, &[]);
+            let role = c.new_id(Some(Kind::LayerSurface(name)));
+            let args = [vec![role, surface, output, self.layer as u32], string_arg("mojie")].concat();
+            c.request(self.shell, 0, &args);
+            c.request(role, 1, &[15]); // anchor to all edges
+            c.request(role, 2, &[u32::MAX]); // -1: ignore panels
+            let mut viewport = 0;
+            if let Some(v) = self.viewporter {
+                viewport = c.new_id(None);
+                c.request(v, 1, &[viewport, surface]);
+            }
+            c.request(surface, 6, &[]);
+            let o = c.outputs.get_mut(&name).unwrap();
+            (o.surface, o.layer, o.viewport) = (surface, role, viewport);
+        }
+    }
+}
+
+/// Fills a monitor of the given size with an area (x, y, width, height) of the buffer,
+/// cropping if the shapes differ.
+fn fill(c: &mut Connection, viewport: u32, area: (usize, usize, usize, usize), (ow, oh): (u32, u32)) {
+    if viewport == 0 || ow == 0 || oh == 0 {
+        return;
+    }
+    let (w, h) = (area.2 as f64, area.3 as f64);
+    let zoom = (ow as f64 / w).max(oh as f64 / h);
+    let (sw, sh) = ((ow as f64 / zoom).min(w), (oh as f64 / zoom).min(h));
+    let fixed = |v: f64| (v * 256.0) as u32;
+    let (x, y) = (area.0 as f64 + (w - sw) / 2.0, area.1 as f64 + (h - sh) / 2.0);
+    c.request(viewport, 1, &[fixed(x), fixed(y), fixed(sw), fixed(sh)]);
+    c.request(viewport, 2, &[ow, oh]);
+}
+
 struct Buffer {
     id: u32,
     memory: SharedMemory,
@@ -285,12 +379,9 @@ struct Buffer {
 /// Plays a clip on all monitors until the desktop goes away.
 pub fn play(mut reader: Reader, layer: Layer) -> Res<()> {
     let mut c = Connection::open()?;
-    let missing = |what: &str| format!("this desktop does not support live wallpapers ({what} is missing)");
     let compositor_v = c.globals.get("wl_compositor").map_or(0, |g| g.1);
-    let compositor = c.global("wl_compositor", 4).ok_or_else(|| missing("wl_compositor"))?;
     let shm = c.global("wl_shm", 1).ok_or_else(|| missing("wl_shm"))?;
-    let shell = c.global("zwlr_layer_shell_v1", 1).ok_or_else(|| missing("wlr-layer-shell"))?;
-    let viewporter = c.global("wp_viewporter", 1);
+    let stage = Stage::new(&mut c, layer)?;
 
     // Only the painter needs the masks.
     let masks = std::mem::take(&mut reader.header.masks);
@@ -302,30 +393,7 @@ pub fn play(mut reader: Reader, layer: Layer) -> Res<()> {
     let mut next = Instant::now();
 
     loop {
-        // Give every monitor a wallpaper surface.
-        let new: Vec<u32> = c.outputs.iter().filter(|(_, o)| o.surface == 0).map(|(&n, _)| n).collect();
-        for name in new {
-            let output = c.outputs[&name].id;
-            let surface = c.new_id(None);
-            c.request(compositor, 0, &[surface]);
-            let region = c.new_id(None);
-            c.request(compositor, 1, &[region]);
-            c.request(surface, 5, &[region]); // empty input region: clicks pass through
-            c.request(region, 0, &[]);
-            let role = c.new_id(Some(Kind::LayerSurface(name)));
-            let args = [vec![role, surface, output, layer as u32], string_arg("mojie")].concat();
-            c.request(shell, 0, &args);
-            c.request(role, 1, &[15]); // anchor to all edges
-            c.request(role, 2, &[u32::MAX]); // -1: ignore panels
-            let mut viewport = 0;
-            if let Some(v) = viewporter {
-                viewport = c.new_id(None);
-                c.request(v, 1, &[viewport, surface]);
-            }
-            c.request(surface, 6, &[]);
-            let o = c.outputs.get_mut(&name).unwrap();
-            (o.surface, o.layer, o.viewport) = (surface, role, viewport);
-        }
+        stage.cover_outputs(&mut c);
         c.flush()?;
 
         // Sleep until something happens or the next frame is due. When no monitor
@@ -370,9 +438,7 @@ pub fn play(mut reader: Reader, layer: Layer) -> Res<()> {
                 let bytes = (h.width * h.height * 4) as u32;
                 let pool = c.new_id(None);
                 c.request(shm, 0, &[pool, bytes]);
-                // The descriptor travels with the pending bytes.
-                let sent = sys::send_with_fd(&c.socket, &c.out, memory.file.as_raw_fd()).map_err(|e| e.to_string())?;
-                c.out.drain(..sent);
+                c.send_fd(memory.file.as_raw_fd())?;
                 let id = c.new_id(Some(Kind::Buffer(buffers.len())));
                 c.request(pool, 0, &[id, 0, h.width as u32, h.height as u32, h.width as u32 * 4, 1]);
                 c.request(pool, 1, &[]);
@@ -405,14 +471,8 @@ pub fn play(mut reader: Reader, layer: Layer) -> Res<()> {
                 continue; // nothing changed; stay ready for the next frame
             }
             o.ready = false;
-            if resized && viewport != 0 && ow > 0 && oh > 0 {
-                // Fill the monitor, cropping if its shape differs from the clip's.
-                let (w, h, ow_, oh_) = (h.width as f64, h.height as f64, ow as f64, oh as f64);
-                let zoom = (ow_ / w).max(oh_ / h);
-                let (sw, sh) = ((ow_ / zoom).min(w), (oh_ / zoom).min(h));
-                let fixed = |v: f64| (v * 256.0) as u32;
-                c.request(viewport, 1, &[fixed((w - sw) / 2.0), fixed((h - sh) / 2.0), fixed(sw), fixed(sh)]);
-                c.request(viewport, 2, &[ow, oh]);
+            if resized {
+                fill(&mut c, viewport, (0, 0, h.width, h.height), (ow, oh));
             }
             c.request(surface, 1, &[b.id, 0, 0]);
             if first || compositor_v < 4 {

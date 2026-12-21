@@ -101,9 +101,11 @@ pub fn apply(clip: &Path, desktop: Desktop, layer: &str) -> Res<()> {
     let mut child = cmd.spawn().map_err(|e| format!("cannot start the player: {e}"))?;
     std::thread::sleep(std::time::Duration::from_millis(600));
     if let Ok(Some(_)) = child.try_wait() {
-        let why = fs::read_to_string(log_path).unwrap_or_default();
+        let why = fs::read_to_string(&log_path).unwrap_or_default();
         return Err(why.trim().trim_start_matches("error: ").to_string());
     }
+    // The player only writes there if something is worth knowing.
+    print!("{}", fs::read_to_string(&log_path).unwrap_or_default());
     println!("Wallpaper is running.");
 
     match desktop {
@@ -111,7 +113,7 @@ pub fn apply(clip: &Path, desktop: Desktop, layer: &str) -> Res<()> {
             let path = autostart_entry();
             let exec: Vec<String> = args.iter().map(|a| desktop_quote(a)).collect();
             let entry = format!(
-                "[Desktop Entry]\nType=Application\nName=mojie\nComment=ASCII live wallpaper\nExec={}\nOnlyShowIn=KDE;\n",
+                "[Desktop Entry]\nType=Application\nName=mojie\nComment=Live wallpaper\nExec={}\nOnlyShowIn=KDE;\n",
                 exec.join(" ")
             );
             write_file(&path, &entry)?;
@@ -174,18 +176,25 @@ fn hyprland_autostart(args: &[String]) -> Res<()> {
     fs::OpenOptions::new()
         .append(true)
         .open(&config)
-        .and_then(|mut f| write!(f, "\n{note} ASCII live wallpaper (added by mojie)\n{line}\n"))
+        .and_then(|mut f| write!(f, "\n{note} Live wallpaper (added by mojie)\n{line}\n"))
         .map_err(|e| format!("cannot edit {}: {e}", config.display()))?;
     println!("It will start at login: added a line to {} (backup: {}).", config.display(), backup.display());
     Ok(())
 }
 
-/// Stops the wallpaper and keeps it from starting at login.
-pub fn stop() {
+/// Stops the player and keeps it from starting at login. Tells whether it was running, and
+/// whether it was set up for login.
+pub fn forget_player() -> (bool, bool) {
     let running = stop_player();
     let auto = [autostart_entry(), hyprland_launcher()].map(|p| fs::remove_file(p).is_ok());
+    (running, auto.contains(&true))
+}
+
+/// Stops the wallpaper for good.
+pub fn stop() {
+    let (running, auto) = forget_player();
     println!("{}", if running { "Wallpaper stopped." } else { "No wallpaper was running." });
-    if auto.contains(&true) {
+    if auto {
         println!("It will not start at login any more.");
     }
 }

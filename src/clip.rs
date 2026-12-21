@@ -126,6 +126,12 @@ fn bad() -> String {
     "the clip is damaged; convert the video again with --force".into()
 }
 
+/// Does this file start like a clip? Unreadable files count, so `open` can explain.
+pub fn is_clip(path: &Path) -> bool {
+    let mut magic = [0u8; 8];
+    !File::open(path).is_ok_and(|mut f| f.read_exact(&mut magic).is_ok() && &magic != MAGIC)
+}
+
 impl Reader {
     pub fn open(path: &Path) -> Result<Reader, String> {
         let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;

@@ -5,10 +5,12 @@ use super::tables::*;
 use super::{Error, Res};
 use std::sync::Arc;
 
-type Lists = ([[u8; 16]; 6], [[u8; 64]; 2]);
+pub(super) type Lists = ([[u8; 16]; 6], [[u8; 64]; 2]);
 
 pub struct Sps {
     pub(super) id: usize,
+    pub(super) level: u32,
+    pub(super) gaps_allowed: bool,
     pub(super) mb_width: usize,
     pub(super) mb_height: usize,
     /// Visible area: left, top, width, height.
@@ -68,9 +70,15 @@ fn default_lists() -> Lists {
 }
 
 impl Sps {
+    /// Unspecified colours: HD video uses BT.709, smaller video BT.601.
+    pub fn is_bt601(&self) -> bool {
+        matches!(self.matrix, 4..=6) || (self.matrix != 1 && self.crop.3 < 720)
+    }
+
     pub(super) fn parse(r: &mut BitReader) -> Res<Sps> {
         let profile = r.bits(8);
-        r.bits(16);
+        r.bits(8);
+        let level = r.bits(8);
         let id = r.ue()? as usize;
         if id > 31 {
             return Err(Error::Corrupt("bad SPS id"));
@@ -94,6 +102,8 @@ impl Sps {
         let poc_type = r.ue()?;
         let mut s = Sps {
             id,
+            level,
+            gaps_allowed: false,
             mb_width: 0,
             mb_height: 0,
             crop: (0, 0, 0, 0),
@@ -128,7 +138,7 @@ impl Sps {
             _ => return Err(Error::Corrupt("bad SPS")),
         }
         s.max_refs = r.ue()? as usize;
-        r.flag();
+        s.gaps_allowed = r.flag();
         s.mb_width = r.ue()? as usize + 1;
         s.mb_height = r.ue()? as usize + 1;
         if log2_max_frame_num > 16 || s.log2_max_poc_lsb > 16 || s.max_refs > 16 {
@@ -174,16 +184,19 @@ pub struct Pps {
     pub(super) id: usize,
     sps_id: usize,
     pub(super) cabac: bool,
-    pic_order_present: bool,
+    pub(super) pic_order_present: bool,
     num_refs: [usize; 2],
     pub(super) weighted: bool,
     pub(super) weighted_bipred: u32,
-    qp: i32,
+    pub(super) qp: i32,
+    pub(super) qs_minus26: i32,
     pub(super) chroma_offset: [i32; 2],
-    deblock_control: bool,
+    pub(super) deblock_control: bool,
     pub(super) constrained_intra: bool,
-    redundant: bool,
+    pub(super) redundant: bool,
     pub(super) transform8: bool,
+    /// Scaling lists in zigzag order.
+    pub(super) lists: Lists,
     /// Dequantisation factors in raster order: [list][qp % 6][position].
     pub(super) scale4: [[[i32; 16]; 6]; 6],
     pub(super) scale8: [[[i32; 64]; 6]; 2],
@@ -206,7 +219,7 @@ impl Pps {
         let weighted = r.flag();
         let weighted_bipred = r.bits(2);
         let qp = 26 + r.se()?;
-        r.se()?;
+        let qs_minus26 = r.se()?;
         let cb = r.se()?;
         let mut p = Pps {
             id,
@@ -217,20 +230,21 @@ impl Pps {
             weighted,
             weighted_bipred,
             qp,
+            qs_minus26,
             chroma_offset: [cb, cb],
             deblock_control: r.flag(),
             constrained_intra: r.flag(),
             redundant: r.flag(),
             transform8: false,
+            lists: sps.scaling.unwrap_or(([[16; 16]; 6], [[16; 64]; 2])),
             scale4: [[[0; 16]; 6]; 6],
             scale8: [[[0; 64]; 6]; 2],
         };
-        let mut lists = sps.scaling.unwrap_or(([[16; 16]; 6], [[16; 64]; 2]));
         if r.more_data() {
             p.transform8 = r.flag();
             if r.flag() {
                 let fallback = sps.scaling.unwrap_or_else(default_lists);
-                lists = scaling_lists(r, if p.transform8 { 2 } else { 0 }, &fallback)?;
+                p.lists = scaling_lists(r, if p.transform8 { 2 } else { 0 }, &fallback)?;
             }
             p.chroma_offset[1] = r.se()?;
         }
@@ -243,7 +257,7 @@ impl Pps {
                     _ => 2,
                 };
                 for l in 0..6 {
-                    p.scale4[l][q][pos] = lists.0[l][k] as i32 * NORM4[q][class] as i32;
+                    p.scale4[l][q][pos] = p.lists.0[l][k] as i32 * NORM4[q][class] as i32;
                 }
             }
             for k in 0..64 {
@@ -257,7 +271,7 @@ impl Pps {
                     _ => 5,
                 };
                 for l in 0..2 {
-                    p.scale8[l][q][pos] = lists.1[l][k] as i32 * NORM8[q][class] as i32;
+                    p.scale8[l][q][pos] = p.lists.1[l][k] as i32 * NORM8[q][class] as i32;
                 }
             }
         }

@@ -82,15 +82,17 @@ impl Shrinker {
         let (cx, cy, w, h) = sps.crop;
         let (x, y, cw, ch) = cover((w, h), grid_px);
         let half = |v: usize| v.div_ceil(2);
-        // Unspecified colours: HD video uses BT.709, smaller video BT.601.
-        let bt601 = matches!(sps.matrix, 4..=6) || (sps.matrix != 1 && h < 720);
         Shrinker {
             cols,
             rows,
             x: [Axis::new(x, cw, cols, w), Axis::new(x / 2.0, cw / 2.0, cols, half(w))],
             y: [Axis::new(y, ch, rows, h), Axis::new(y / 2.0, ch / 2.0, rows, half(h))],
             crop: (cx, cy),
-            matrix: if bt601 { [1.402, -0.34414, -0.71414, 1.772] } else { [1.5748, -0.18732, -0.46812, 1.8556] },
+            matrix: if sps.is_bt601() {
+                [1.402, -0.34414, -0.71414, 1.772]
+            } else {
+                [1.5748, -0.18732, -0.46812, 1.8556]
+            },
             full_range: sps.full_range,
         }
     }
