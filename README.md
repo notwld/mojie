@@ -1,9 +1,16 @@
 # mojie
 
-**Turns any video into an ASCII live wallpaper
+Turns any video into an ASCII live wallpaper
 for KDE Plasma and Hyprland.
 
-![A fractal video drawn with thousands of tiny coloured letters](docs/preview.png)
+| | |
+|---|---|
+| ![Golden Elden Ring symbol drawn in letters](docs/elden-ring.jpg) | ![Malenia from Elden Ring drawn in letters](docs/malenia.jpg) |
+| ![Hatsune Miku drawn in letters](docs/miku.jpg) | ![Zenitsu from Demon Slayer drawn in letters](docs/zenitsu.jpg) |
+| ![Malenia in green letters only](docs/malenia-green.jpg) | ![Miku in blue letters only](docs/miku-blue.jpg) |
+
+The last row uses `--color "#00ff88"` and `--color "#89b4fa"`. Click a picture to see the
+letters at full size.
 
 - **Light.** About 20 MB of memory while running at 1080p, 16 MB of which is the picture
   itself. No video is decoded during playback: only letters that change are redrawn.
