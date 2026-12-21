@@ -1,6 +1,6 @@
 # mojie
 
-**文字絵** (*moji-e*, "letter picture") turns any video into an ASCII live wallpaper
+**Turns any video into an ASCII live wallpaper
 for KDE Plasma and Hyprland.
 
 ![A fractal video drawn with thousands of tiny coloured letters](docs/preview.png)
