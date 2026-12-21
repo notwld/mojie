@@ -337,7 +337,8 @@ impl Stage {
             c.request(surface, 5, &[region]); // empty input region: clicks pass through
             c.request(region, 0, &[]);
             let role = c.new_id(Some(Kind::LayerSurface(name)));
-            let args = [vec![role, surface, output, self.layer as u32], string_arg("mojie")].concat();
+            // KWin takes the window type from this name, and "Peek at Desktop" hides all others.
+            let args = [vec![role, surface, output, self.layer as u32], string_arg("desktop")].concat();
             c.request(self.shell, 0, &args);
             c.request(role, 1, &[15]); // anchor to all edges
             c.request(role, 2, &[u32::MAX]); // -1: ignore panels
