@@ -7,7 +7,6 @@ for KDE Plasma and Hyprland.
 |---|---|
 | ![Golden Elden Ring symbol drawn in letters](docs/elden-ring.jpg) | ![Malenia from Elden Ring drawn in letters](docs/malenia.jpg) |
 | ![Hatsune Miku drawn in letters](docs/miku.jpg) | ![Zenitsu from Demon Slayer drawn in letters](docs/zenitsu.jpg) |
-| ![Malenia with her sword drawn in letters](docs/malenia-sword.jpg) | ![Zenitsu gripping his sword drawn in letters](docs/zenitsu-calm.jpg) |
 
 Click a picture to see the letters at full size.
 
