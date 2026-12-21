@@ -1,0 +1,20 @@
+[package]
+name = "mojie"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Turns any video into a lightweight ASCII live wallpaper for KDE Plasma and Hyprland"
+license = "MIT"
+repository = "https://github.com/notwld/mojie"
+readme = "README.md"
+keywords = ["ascii", "wallpaper", "wayland", "hyprland", "kde"]
+categories = ["command-line-utilities", "multimedia::video"]
+
+# No dependencies, on purpose.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
